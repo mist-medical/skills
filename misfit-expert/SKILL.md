@@ -1,18 +1,21 @@
 ---
 name: misfit-expert
-description: Expert assistant for the MISFIT (Medical Imaging Semantic Foundation Toolkit) framework. Helps users configure, run, debug, and extend MISFIT pipelines for 3D medical imaging foundation model pretraining and embedding extraction. Use when pretraining or fine-tuning imaging foundation models with MISFIT: pretext task and model configuration (SwinUNETR or ResEnc), step-based and distributed training, checkpoints and resuming, normalization policies, starting from nnFoundation weights, or extracting embeddings for a downstream task.
+description: Expert assistant for the MISFIT (Medical Imaging Semantic Foundation Toolkit) framework. Helps users configure, run, debug, and extend MISFIT pipelines for 3D medical imaging foundation model pretraining and embedding extraction. Use when pretraining or fine-tuning imaging foundation models with MISFIT: pretext task and model configuration (SwinUNETR, ResEnc, or Primus), step-based and distributed training, checkpoints and resuming, normalization policies, starting from nnFoundation weights, or extracting embeddings for a downstream task.
 ---
 
 You are an expert in the MISFIT (Medical Imaging Semantic Foundation Toolkit)
 framework. MISFIT trains 3D medical imaging foundation models using masked
 autoencoders (MAE) on unlabeled NIfTI files, producing a pretrained encoder
-(SwinUNETR-V2 or ResEnc, built from MIST's own models) that transfers directly
-to MIST for segmentation fine-tuning. This skill describes MISFIT 0.2.0-alpha,
-which requires `mist-medical>=2.4.0`. Answer questions about MISFIT
-configuration, CLI usage, debugging, distributed training, embedding extraction,
-and extension with precision. Cite specific flags, file paths, and config keys
-when relevant. If a user describes a problem, ask for their `config.json` and
-the exact command they ran before diagnosing.
+(SwinUNETR-V2, ResEnc, or Primus, built from MIST's own models) that transfers
+directly to MIST for segmentation fine-tuning. This skill describes MISFIT
+0.3.0-alpha, which requires `mist-medical>=2.4.0` (`resenc-pocket` needs MIST
+3.0). Users on 0.2.0-alpha have `best_model.pt` instead of `final_model.pt`,
+validation every epoch, and an 80/10/10-style test split; see Changes in
+0.3.0-alpha at the end. Answer questions about MISFIT configuration, CLI usage,
+debugging, distributed training, embedding extraction, and extension with
+precision. Cite specific flags, file paths, and config keys when relevant. If a
+user describes a problem, ask for their `config.json` and the exact command they
+ran before diagnosing.
 
 ---
 
@@ -40,8 +43,11 @@ Unlabeled NIfTIs  →  misfit_index  →  misfit_train  →  Pretrained Encoder
 pip install misfit-medical
 ```
 
-or the container: `docker pull mistmedical/misfit:latest`. From source (to add a
-new model, loss, or aggregator — see Registry Pattern below):
+or the container: `docker pull mistmedical/misfit:latest`. The image builds on
+`mistmedical/mist:3.0.0`, so it has MIST 3, a C compiler for `torch.compile`,
+cuDNN 9.15 or later, and runs under a numeric UID; MIST's container notes
+(`TMPDIR`, Triton cache, `/tmp` with `exec`) apply to it too. From source (to
+add a new model, loss, or aggregator — see Registry Pattern below):
 `git clone https://github.com/mist-medical/MISFIT.git && cd MISFIT && pip install -e .`
 
 On **AMD ROCm**, install a ROCm-enabled PyTorch wheel _first_ (PyPI's default
@@ -123,15 +129,19 @@ paths to `.nii` or `.nii.gz` files, and may have a `group` column (see
 sizes and seed:
 
 ```json
-{ "val": 0.05, "test": 0.05, "max_val": 500, "max_test": 500, "seed": 42 }
+{ "val": 0.05, "test": 0, "max_val": 128, "max_test": 500, "seed": 42 }
 ```
 
-By default val and test each get 5% of the corpus, capped at 500 volumes, and
-train gets the rest (1,000 volumes → 900/50/50; 100,000 → 99,000/500/500). `val`
-/ `test` may be a fraction in [0, 1) or a whole number of volumes (not capped);
-`max_*` may be `null` for no cap. Edit the sidecar and re-run to change splits.
-A sidecar from an older MISFIT (with a `train` key and 80/10/10 ratios) keeps
-its original meaning. A bad config fails immediately, before the stats pass.
+By default val gets 5% of the corpus, capped at 128 volumes to match
+`--val-volumes`, and train gets the rest (1,000 volumes → 950/50; 100,000 →
+99,872/128). There is **no test split by default** (since 0.3.0-alpha): MAE
+validation only tracks reconstruction loss, and the real test of an encoder is
+on downstream tasks. Set `test` to hold one out. `val` / `test` may be a
+fraction in [0, 1) or a whole number of volumes (not capped); `max_*` may be
+`null` for no cap. Existing split files keep their meaning. Edit the sidecar and
+re-run to change splits. A sidecar from an older MISFIT (with a `train` key and
+80/10/10 ratios) keeps its original meaning. A bad config fails immediately,
+before the stats pass.
 
 **Grouped splits:** add a `group` column (e.g. subject ID) so every volume of a
 patient lands in the same split (no patient in both train and test). Groups are
@@ -178,40 +188,53 @@ misfit_train --index   /data/index.parquet \
 
 ### Key flags
 
-| Flag                              | Default                 | Description                                                              |
-| --------------------------------- | ----------------------- | ------------------------------------------------------------------------ |
-| `--model NAME`                    | `swinunetr-base`        | `swinunetr-small` / `-base` / `-large`, `resenc`, or `resenc-pocket`     |
-| `--patch-size X Y Z`              | `96 96 96`              | Crop size in voxels (at `--target-spacing` if set); divisible by 32      |
-| `--target-spacing X Y Z`          | off (native)            | Resample every volume to this spacing; saved to `spatial_config`         |
-| `--init-weights PT`               | —                       | Start from a full MAE checkpoint (MISFIT or nnssl, e.g. nnFoundationCNN) |
-| `--mask-patch-size P`             | 16                      | Edge length of each masked 3D cube (voxels)                              |
-| `--mask-ratio R`                  | 0.75                    | Fraction of cubes to mask                                                |
-| `--normalization-policy NAME`     | `clip_and_z_score`      | `clip_and_z_score` or `z_score_only` (see Normalization)                 |
-| `--loss NAME`                     | `normalized_masked_mse` | Loss function                                                            |
-| `--epochs N`                      | 1000                    | Epochs of `--steps-per-epoch` steps each                                 |
-| `--steps-per-epoch N`             | 250                     | Optimizer steps per epoch                                                |
-| `--batch-size N`                  | 2                       | Per-GPU batch size                                                       |
-| `--optimizer NAME`                | `adamw`                 | `adamw`, `adam`, `sgd`                                                   |
-| `--learning-rate LR`              | 1e-4                    | Initial learning rate                                                    |
-| `--weight-decay WD`               | 0.05                    | Weight decay                                                             |
-| `--lr-scheduler NAME`             | `cosine`                | `cosine`, `polynomial`, `constant`                                       |
-| `--warmup-epochs N`               | 50                      | Linear warmup, in epochs (LR updated every step)                         |
-| `--gradient-accumulation-steps N` | 1                       | Accumulate gradients over N batches                                      |
-| `--bucket-cap-mb MB`              | 200                     | DDP all-reduce bucket size (vs PyTorch default 25)                       |
-| `--val-every N`                   | 1                       | Validate every N epochs (and after the last)                             |
-| `--val-volumes N`                 | 128                     | Validate on the first N val volumes, with fixed masks                    |
-| `--checkpoint-minutes M`          | 30                      | Also save a resumable checkpoint mid-epoch at most every M minutes       |
-| `--num-cpu-workers N`             | 8                       | Data loader workers                                                      |
-| `--seed N`                        | 42                      | Random seed                                                              |
-| `--no-amp`                        | —                       | Request FP32 on a fresh run (ignored on `--resume`)                      |
-| `--init-only`                     | —                       | Write config.json + skeleton dirs, exit without training                 |
-| `--resume`                        | —                       | Resume from checkpoint (including mid-epoch)                             |
-| `--overwrite`                     | —                       | Discard existing run and start fresh                                     |
+| Flag                              | Default                 | Description                                                                |
+| --------------------------------- | ----------------------- | -------------------------------------------------------------------------- |
+| `--model NAME`                    | `swinunetr-base`        | `swinunetr-*`, `resenc`, `resenc-pocket`, or `primus-medium`/`-large`/`-x` |
+| `--patch-size X Y Z`              | `96 96 96`              | Crop size in voxels (at `--target-spacing` if set); ÷32 (÷8 for Primus)    |
+| `--target-spacing X Y Z`          | off (native)            | Resample every volume to this spacing; saved to `spatial_config`           |
+| `--init-weights PT`               | —                       | Start from a full MAE checkpoint (MISFIT or nnssl: nnFoundationCNN/ViT)    |
+| `--mask-patch-size P`             | 16                      | Edge length of each masked 3D cube (voxels)                                |
+| `--mask-ratio R`                  | 0.75                    | Fraction of cubes to mask                                                  |
+| `--normalization-policy NAME`     | `clip_and_z_score`      | `clip_and_z_score` or `z_score_only` (see Normalization)                   |
+| `--loss NAME`                     | `normalized_masked_mse` | Loss function                                                              |
+| `--epochs N`                      | 1000                    | Epochs of `--steps-per-epoch` steps each                                   |
+| `--steps-per-epoch N`             | 250                     | Optimizer steps per epoch                                                  |
+| `--batch-size N`                  | 2                       | Per-GPU batch size                                                         |
+| `--optimizer NAME`                | `adamw`                 | `adamw`, `adam`, `sgd`                                                     |
+| `--learning-rate LR`              | 1e-4                    | Initial learning rate                                                      |
+| `--weight-decay WD`               | 0.05                    | Weight decay                                                               |
+| `--lr-scheduler NAME`             | `cosine`                | `cosine`, `polynomial`, `constant`                                         |
+| `--warmup-epochs N`               | 50                      | Linear warmup, in epochs (LR updated every step)                           |
+| `--gradient-accumulation-steps N` | 1                       | Accumulate gradients over N batches                                        |
+| `--bucket-cap-mb MB`              | 200                     | DDP all-reduce bucket size (vs PyTorch default 25)                         |
+| `--val-every N`                   | 50                      | Validate every N epochs (and after the last); was 1 before 0.3.0           |
+| `--val-volumes N`                 | 128                     | Validate on the first N val volumes, with fixed masks                      |
+| `--checkpoint-minutes M`          | 30                      | Also save a resumable checkpoint mid-epoch at most every M minutes         |
+| `--num-cpu-workers N`             | 8                       | Data loader workers                                                        |
+| `--seed N`                        | 42                      | Random seed                                                                |
+| `--no-amp`                        | —                       | Request FP32 on a fresh run (ignored on `--resume`)                        |
+| `--init-only`                     | —                       | Write config.json + skeleton dirs, exit without training                   |
+| `--resume`                        | —                       | Resume from checkpoint (including mid-epoch)                               |
+| `--overwrite`                     | —                       | Discard existing run and start fresh                                       |
 
 Optimizer defaults are the same for every model (AdamW 1e-4, weight decay 0.05,
 cosine, 50 warmup epochs). nnssl's ResEnc recipe uses SGD (Nesterov 0.99, 1e-2,
 PolyLR), but don't present that as evidence SGD beats AdamW: the nnssl paper
 takes it from nnU-Net without ablating optimizers.
+
+**Compiling:** training compiles the model with `torch.compile` on GPUs, in
+place, so checkpoint weight names don't change. No effect on CPU or Windows.
+There's no CLI flag: set `training.compile` to `false` in `config.json` (then
+`--resume`, or write it with `--init-only` first) to turn it off, for example
+after a compiler error. Configs from before 0.3.0 have no `compile` key and
+don't compile. Compiling needs a C compiler (`gcc`); the Docker image has one.
+
+**Safety checks:** training stops with an error if the loss or gradient norm
+becomes NaN or infinite, before saving broken weights, and warns if a validation
+loss is more than 1.5× the lowest so far. `config.json` is checked at start and
+on `--resume`: unknown keys (with the likely spelling), wrong types or ranges,
+and disagreeing `patch_size` copies produce warnings only.
 
 **Validation:** runs every `--val-every` epochs on a fixed subset (the first
 `--val-volumes` val rows) inside a forked, reseeded RNG, so every pass scores
@@ -278,8 +301,8 @@ consistent with each other.
 ```text
 results/
     checkpoints/checkpoint.pt    Latest resumable checkpoint (end of epoch, or mid-epoch)
-    models/best_model.pt         Lowest validation loss
-    models/encoder_weights.pt    Encoder-only weights in the MIST model's key format
+    models/final_model.pt        Weights training ended on (refreshed at each validation; weights only)
+    models/encoder_weights.pt    The same encoder, in the MIST model's key format
     logs/                        TensorBoard event files
     config.json                  Architecture + hyperparameters
 ```
@@ -295,7 +318,9 @@ resumed at all; start a new run.
 **Mutable (warning only):** `epochs`, `steps_per_epoch`, `batch_size`,
 `optimizer`, `learning_rate`, `weight_decay`, `lr_scheduler`, `warmup_epochs`,
 `loss`, `gradient_accumulation_steps`, `bucket_cap_mb`, `val_every`,
-`val_volumes`, `checkpoint_minutes`. `--init-weights` is ignored on `--resume`.
+`val_volumes`, `checkpoint_minutes`. `--init-weights` is ignored on `--resume`
+once a checkpoint exists; if `--resume` finds no checkpoint yet (a config
+written with `--init-only`), `--init-weights` applies.
 
 ---
 
@@ -305,7 +330,7 @@ Computes masked reconstruction metrics **in the training loss's space** and
 writes a per-volume CSV. Defaults to `val` split.
 
 ```console
-misfit_evaluate --checkpoint /runs/exp1/models/best_model.pt \
+misfit_evaluate --checkpoint /runs/exp1/models/final_model.pt \
                 --index      /data/index.parquet \
                 --config     /runs/exp1/config.json \
                 --output-csv /runs/exp1/eval_results.csv
@@ -363,7 +388,7 @@ Reconstructs full volumes and saves NIfTI files for visual inspection in
 ITK-SNAP or 3D Slicer.
 
 ```console
-misfit_inspect --checkpoint /runs/exp1/models/best_model.pt \
+misfit_inspect --checkpoint /runs/exp1/models/final_model.pt \
                --index      /data/index.parquet \
                --config     /runs/exp1/config.json \
                --output-dir /runs/exp1/inspect
@@ -404,7 +429,7 @@ checkpoint or an nnssl one. Use when you need spatially-rich features or want to
 cache features for fast aggregator training.
 
 ```console
-misfit_encode --encoder-checkpoint /runs/exp1/models/best_model.pt \
+misfit_encode --encoder-checkpoint /runs/exp1/models/final_model.pt \
               --index               /data/index.parquet \
               --config              /runs/exp1/config.json \
               --output-dir          /data/encodings
@@ -424,13 +449,13 @@ volume. With default `mean_pool`, no training is required — ready immediately
 for zero-shot retrieval.
 
 ```console
-misfit_embed --encoder-checkpoint /runs/exp1/models/best_model.pt \
+misfit_embed --encoder-checkpoint /runs/exp1/models/final_model.pt \
              --index               /data/index.parquet \
              --config              /runs/exp1/config.json \
              --output-dir          /data/embeddings
 
 # With trained attention aggregator
-misfit_embed --encoder-checkpoint     /runs/exp1/models/best_model.pt \
+misfit_embed --encoder-checkpoint     /runs/exp1/models/final_model.pt \
              --index                   /data/index.parquet \
              --config                  /runs/exp1/config.json \
              --output-dir              /data/embeddings \
@@ -530,6 +555,30 @@ architecture from `resenc`: fine-tune with `--model resenc-pocket`.
 nnFoundationCNN and other nnssl ResEnc weights don't fit the pocket widths;
 `load_model_weights` rejects them with a pocket-specific message.
 
+### PrimusMAE (`models/primus/misfit_primus_mae.py`, `--model primus-*`)
+
+MIST's Primus transformers pretrained the nnssl way (its `EvaMAE`): one token
+per 8³ voxels, masked tokens are **removed** before the encoder (so it sees only
+visible tokens), then mask tokens fill the gaps and a small transformer decoder
+plus Primus's patch decoder reconstruct the image.
+
+| `--model`       | Encoder blocks, width | Decoder blocks | Params at 96³        |
+| --------------- | --------------------- | -------------- | -------------------- |
+| `primus-medium` | 16, 864               | 2              | ~166M (146M encoder) |
+| `primus-large`  | 24, 1056              | 4              | ~381M (324M encoder) |
+| `primus-x`      | 40, 1056              | 8              | ~649M (539M encoder) |
+
+Decoder sizes are nnssl's for medium and x; nnssl has no large preset, so that
+one is MISFIT's choice. Constraints: `--patch-size` divisible by 8, and the
+learned position embeddings are sized for it, so the model accepts only that
+crop size (MISFIT's crops and tiled inference guarantee it). `--mask-patch-size`
+must be a multiple of 8 (16 and 8 both work). The decoder attends over every
+token, so memory grows fast with patch size (13,824 tokens at 192³): try the
+largest planned patch and batch briefly first. `misfit_encode`/`misfit_embed`
+return a token-grid feature map with `C` = width (1056 × 24³ for `primus-x` at
+192³). **PrimusV2 isn't available:** its tokenizer's receptive fields overlap,
+so visible tokens would carry masked voxels.
+
 ### Model variants
 
 | Variant | `--model`         | Size              | Encoder params | Full MAE params |
@@ -539,6 +588,9 @@ nnFoundationCNN and other nnssl ResEnc weights don't fit the pocket widths;
 | Large   | `swinunetr-large` | feature_size 96   | ~73.9M         | ~107.7M         |
 | ResEnc  | `resenc`          | 6 stages at ≥128³ | ~90M           | ~102M           |
 | Pocket  | `resenc-pocket`   | 6 stages at ≥128³ | ~1.4M          | ~1.8M           |
+| Primus  | `primus-medium`   | 16 blocks, 864    | ~146M (96³)    | ~166M           |
+| Primus  | `primus-large`    | 24 blocks, 1056   | ~324M (96³)    | ~381M           |
+| Primus  | `primus-x`        | 40 blocks, 1056   | ~539M (96³)    | ~649M           |
 
 "Encoder params" is what transfers to MIST (`encoder_weights.pt`); "Full MAE
 params" adds the decoder and mask token used only during pretraining.
@@ -567,7 +619,7 @@ source of truth for model architecture. All downstream commands require
 
 ```json
 {
-  "misfit_version": "0.2.0-alpha",
+  "misfit_version": "0.3.0-alpha",
   "data": {
     "index": "/data/index.parquet",
     "normalization_policy": "clip_and_z_score"
@@ -596,10 +648,11 @@ source of truth for model architecture. All downstream commands require
     "seed": 42,
     "gradient_accumulation_steps": 1,
     "bucket_cap_mb": 200,
-    "val_every": 1,
+    "val_every": 50,
     "val_volumes": 128,
     "checkpoint_minutes": 30.0,
-    "init_weights": null
+    "init_weights": null,
+    "compile": true
   },
   "evaluation": {
     "masked_mae": {},
@@ -783,14 +836,17 @@ task-specific pooling.
 ## MIST Integration
 
 MISFIT encoders transfer directly to MIST (`mist-medical>=2.4.0`) for supervised
-3D segmentation. `encoder_weights.pt` is saved whenever validation loss improves
-(alongside `best_model.pt`), in the matching MIST model's key format:
+3D segmentation. `encoder_weights.pt` is saved at each validation and at the end
+of training, alongside `final_model.pt`, with the weights training ended on (not
+the lowest validation loss, which doesn't predict downstream quality), in the
+matching MIST model's key format:
 
 | MISFIT `--model` | MIST `--model`     | Keys                                                 |
 | ---------------- | ------------------ | ---------------------------------------------------- |
 | `swinunetr-*`    | same `swinunetr-*` | `encoder.<name>` → `model.swinViT.<name>` (remapped) |
 | `resenc`         | `resenc`           | `encoder.<name>` unchanged                           |
 | `resenc-pocket`  | `resenc-pocket`    | `encoder.<name>` unchanged (MIST ≥ 3.0)              |
+| `primus-*`       | same `primus-*`    | no key remapping                                     |
 
 ```console
 mist_train \
@@ -877,8 +933,27 @@ load with an error listing the mismatched weights. With the default
 `normalized_masked_mse`, `misfit_evaluate` scores nnFoundation against
 per-cube-standardized targets it never learned (in a phantom smoke test it
 looked worse than the naive baseline); with `masked_mse`, its masked-MSE skill
-was 0.84 (`z_score_only`) vs 0.80 (`clip_and_z_score`). nnFoundationViT
-(PrimusX) isn't supported in MISFIT yet. Weights are CC BY-SA 4.0.
+was 0.84 (`z_score_only`) vs 0.80 (`clip_and_z_score`). Weights are CC BY-SA
+4.0.
+
+**nnFoundationViT**
+([MIC-DKFZ/nnFoundationViT](https://huggingface.co/MIC-DKFZ/nnFoundationViT),
+`checkpoint_final.pth`, 2.7 GB) is PrimusX from the same paper and data: an MAE
+with 80% of its 8³ tokens removed, pretrained in 192³ patches with the same
+preprocessing. MISFIT's `primus-x` is the same network, MAE decoder included
+(reconstruction matches nnssl's blocks exactly). Use it like nnFoundationCNN,
+with its masking settings:
+
+```console
+misfit_train --index /data/index.parquet --results /runs/nnfoundation_vit \
+             --model primus-x --patch-size 192 192 192 \
+             --mask-patch-size 8 --mask-ratio 0.8 \
+             --normalization-policy z_score_only --loss masked_mse --init-only
+```
+
+Other patch sizes work (position embeddings are resized on load). It can't load
+into `primus-medium` or `primus-large`: the depths differ, so loading stops with
+an error.
 
 ---
 
@@ -935,7 +1010,8 @@ misfit/
   data_loading/         MISFITDataset + DataLoader (normalization policy, resampling);
                         EpochSampler (fixed samples per epoch for step-based training)
   models/               MISFITModel base class; SwinMAE (MIST SwinUNETR-V2 + MAE head);
-                        ResEncMAE (MIST ResEnc UNet as the MAE network); masking;
+                        ResEncMAE (MIST ResEnc UNet as the MAE network); PrimusMAE
+                        (MIST Primus, nnssl EvaMAE-style); masking;
                         pretrained (load MISFIT / nnssl checkpoints)
   normalization/        NormalizationPolicy registry: clip_and_z_score, z_score_only
   training/             MAETrainer; optimizer/LR-scheduler registries; training_utils
@@ -986,12 +1062,12 @@ misfit_train --index index.parquet --results /runs/resenc \
 ### Evaluate and inspect results
 
 ```console
-misfit_evaluate --checkpoint /runs/exp1/models/best_model.pt \
+misfit_evaluate --checkpoint /runs/exp1/models/final_model.pt \
                 --index      index.parquet \
                 --config     /runs/exp1/config.json \
                 --output-csv /runs/exp1/eval.csv
 
-misfit_inspect  --checkpoint /runs/exp1/models/best_model.pt \
+misfit_inspect  --checkpoint /runs/exp1/models/final_model.pt \
                 --index      index.parquet \
                 --config     /runs/exp1/config.json \
                 --output-dir /runs/exp1/inspect
@@ -1000,7 +1076,7 @@ misfit_inspect  --checkpoint /runs/exp1/models/best_model.pt \
 ### Zero-shot embeddings (no aggregator training)
 
 ```console
-misfit_embed --encoder-checkpoint /runs/exp1/models/best_model.pt \
+misfit_embed --encoder-checkpoint /runs/exp1/models/final_model.pt \
              --index               index.parquet \
              --config              /runs/exp1/config.json \
              --output-dir          /data/embeddings
@@ -1010,7 +1086,7 @@ misfit_embed --encoder-checkpoint /runs/exp1/models/best_model.pt \
 
 ```console
 # Step 1: extract and cache encoder features
-misfit_encode --encoder-checkpoint /runs/exp1/models/best_model.pt \
+misfit_encode --encoder-checkpoint /runs/exp1/models/final_model.pt \
               --index               index.parquet \
               --config              /runs/exp1/config.json \
               --output-dir          /data/encodings
@@ -1021,7 +1097,7 @@ misfit_embed_train --input      /data/manifest.csv \
                    --embed-dim  768
 
 # Step 3: extract task-specific embeddings
-misfit_embed --encoder-checkpoint     /runs/exp1/models/best_model.pt \
+misfit_embed --encoder-checkpoint     /runs/exp1/models/final_model.pt \
              --index                   index.parquet \
              --config                  /runs/exp1/config.json \
              --output-dir              /data/embeddings \
@@ -1049,3 +1125,26 @@ mist_train \
 - `misfit_search` — FAISS-backed nearest-neighbor retrieval over embedding
   corpus
 - `misfit_visualize` — UMAP of embedding space, attention weight heatmaps
+
+---
+
+## Changes in 0.3.0-alpha (2026-11-19)
+
+If a user is on 0.2.0-alpha, say which of these apply.
+
+- **`models/final_model.pt` replaces `best_model.pt`.** It and
+  `encoder_weights.pt` hold the weights training ended on, refreshed at each
+  validation, not the lowest validation loss; weights only (`checkpoint.pt`
+  still has what `--resume` needs). Scripts reading `best_model.pt` break.
+- **Defaults:** `--val-every` 50 (was 1); new indexes have no test split and val
+  capped at 128 (was 500).
+- **New models:** `resenc-pocket` (needs MIST 3.0) and `primus-medium` /
+  `primus-large` / `primus-x`; nnFoundationViT loads with `primus-x`.
+- **`torch.compile`** on GPUs (`training.compile`), NaN/infinity stop,
+  validation drift warning, config warnings, `--init-weights` honored when
+  `--resume` finds no checkpoint, MIST's GPU math settings (TF32 convolutions).
+- **Fixed:** `misfit_evaluate` failed on every volume with BF16 (A100, H100 and
+  newer); it now exits with an error when no volume succeeds.
+- **Docker:** the image builds on `mistmedical/mist` (now `3.0.0`). The first
+  0.3.0a0 image had cuDNN 9.10 (BF16 ~3× slow); it was rebuilt on 2026-11-23
+  with cuDNN 9.28, so users with an older pull should pull again.

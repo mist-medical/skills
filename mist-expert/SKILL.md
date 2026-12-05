@@ -491,14 +491,14 @@ Notes on the newer architectures:
   depth limit, and an axis is downsampled only when its spacing is under twice
   the finest spacing among axes that can still be downsampled. Its parameter
   names match nnU-Net's `PlainConvUNet`, so those checkpoints load directly.
-- **Pocket nnU-Nets** (unreleased, after 3.0.0rc0): `nnunet-plain-pocket` is
+- **Pocket nnU-Nets** (3.0.0rc1 and later): `nnunet-plain-pocket` is
   `nnunet-plain` at a constant 32 filters, so it differs from the default only
   in width (the clean width comparison). `nnunet-res-pocket` is the residual
   pocket network that `nnunet-pocket` always built; `nnunet-pocket` is now an
   alias for it, like `nnunet` for `nnunet-res`, so old configs and checkpoints
   are unchanged. Note that `nnunet-pocket` is residual: comparing it with
-  `nnunet-plain` changes both width and block type. In 3.0.0rc0 only
-  `nnunet-pocket` exists.
+  `nnunet-plain` changes both width and block type. 3.0.0rc0 has only
+  `nnunet-pocket`.
 - **`resenc`** is the Residual Encoder UNet from _nnU-Net Revisited_ (Isensee et
   al., 2024): ResNet-D blocks `(1, 3, 4, 6, 6, 6)` per stage, filters 32 → 320,
   plain UNet decoder, deep supervision. It uses the same adaptive topology as
@@ -570,10 +570,10 @@ Composite losses blend a region term and a boundary/topology term:
 
 `linear` and `cosine` take `init_pause` (default 5), `start_val` (1.0), and
 `end_val` (0.0). α equals `start_val` for 0-based epochs `0..init_pause`
-inclusive, so the default holds 6 epochs; decay starts at epoch `init_pause + 1`.
-`constant` takes `value` (0.5). Without a schedule (`null`), α is 0.5. The CLI
-flag writes the schedule's default params to `config.json`; fine-tune them under
-`training.loss.composite_loss_weighting`:
+inclusive, so the default holds 6 epochs; decay starts at epoch
+`init_pause + 1`. `constant` takes `value` (0.5). Without a schedule (`null`), α
+is 0.5. The CLI flag writes the schedule's default params to `config.json`;
+fine-tune them under `training.loss.composite_loss_weighting`:
 
 ```json
 "loss": {
@@ -931,14 +931,14 @@ mist_train --results /path/to/results --numpy /path/to/numpy \
 **`--pretrained-config`** is optional. For MIST or MISFIT checkpoints, pass the
 source `config.json`: MIST checks that the architecture matches and, for
 adaptive architectures, that `patch_size` and `target_spacing` match. For
-`resenc`, `resenc-pocket`, `nnunet-plain`, and `nnunet-plain-pocket` a patch size or spacing mismatch
-is only a **warning**, because each
-stage's parameter shapes don't depend on the patch size, so every shared stage
-still transfers exactly. A MISFIT config with a null `target_spacing`
-(pretrained without resampling) or no `spatial_config` warns that spacing can't
-be checked. Without `--pretrained-config`, MIST warns that it is skipping
-validation and loads whatever matches (still subject to the safety checks
-above). nnssl checkpoints have no MIST-style config, so omit it for them.
+`resenc`, `resenc-pocket`, `nnunet-plain`, and `nnunet-plain-pocket` a patch
+size or spacing mismatch is only a **warning**, because each stage's parameter
+shapes don't depend on the patch size, so every shared stage still transfers
+exactly. A MISFIT config with a null `target_spacing` (pretrained without
+resampling) or no `spatial_config` warns that spacing can't be checked. Without
+`--pretrained-config`, MIST warns that it is skipping validation and loads
+whatever matches (still subject to the safety checks above). nnssl checkpoints
+have no MIST-style config, so omit it for them.
 
 If `in_channels` differs between source and target, `--input-channel-strategy`
 controls the first convolution:
@@ -1046,8 +1046,8 @@ resolved value is persisted back to `config.json` (same pattern as
 
 - **`training.hardware.data_loader`**: always MIST's generic loader
   (`mist/data_loading/generic_loader.py`) since 3.0, which removed NVIDIA DALI.
-  `"auto"` and `"dali"` (from 2.x configs) resolve to `"generic"`; `"dali"` warns.
-  It reads each patch with positioned reads from C-order `.npy` files, in
+  `"auto"` and `"dali"` (from 2.x configs) resolve to `"generic"`; `"dali"`
+  warns. It reads each patch with positioned reads from C-order `.npy` files, in
   `DataLoader` workers that last the whole fold, and pads on the GPU. It only
   extracts patches: augmentation runs in PyTorch on each batch on the training
   device (`mist/data_loading/augmentation.py`). The `[dali]` and `[train]`
@@ -1057,8 +1057,8 @@ resolved value is persisted back to `config.json` (same pattern as
   (ROCm routes `"nccl"` to RCCL transparently — no code change needed), `"gloo"`
   on CPU-only hardware. Defaults to `"auto"`; an explicit value is never
   overridden. CPU-only training is single-process only — no multi-CPU-process
-distributed training (multi-GPU DDP, on either CUDA or ROCm, works as described
-below).
+  distributed training (multi-GPU DDP, on either CUDA or ROCm, works as
+  described below).
 
 Loader/backend selection is implemented via a small registry
 (`mist.data_loading.data_loader_registry`), the same pattern used for models,
@@ -1110,13 +1110,59 @@ has finished:
 mist_finalize --results /shared/results
 ```
 
+### Docker and containers
+
+The `mistmedical/mist` image (`:3.0.1`, `:latest`; pre-releases never move
+`latest`) has MIST, PyTorch 2.9.1, cuDNN 9.15 or later, and a C compiler for
+`torch.compile`. Other images build on it: MISFIT's (`mistmedical/misfit`) and
+MIST Glioma's (`mistmedical/mist-glioma`). Typical run:
+
+```console
+docker run --rm -it -u $(id -u):$(id -g) --gpus all --ipc=host \
+           --ulimit memlock=-1 --ulimit stack=67108864 \
+           -v /your/working/directory/:/workspace mistmedical/mist:latest
+```
+
+Common container failures under a non-root or numeric UID (`docker run -u`,
+Kubernetes `runAsUser`, Apptainer/Singularity on HPC):
+
+- **`getpwuid(): uid not found`** or a MONAI `getpass.getuser()` error: the
+  image sets `USER` and `LOGNAME` to `mist`; if a runtime clears them, set them.
+- **`OSError: AF_UNIX path too long`**: `TMPDIR` points at a long path (often a
+  run folder on a network filesystem). Data loader workers create Unix sockets
+  there; set `TMPDIR=/tmp` or another short local path.
+- **`failed to map segment from shared object`** when compiling: `/tmp` is a
+  `tmpfs` mounted `noexec`. Compiled kernels are cached under `/tmp` (the image
+  sets `TRITON_CACHE_DIR=/tmp/triton`); mount it with `exec` or point
+  `TRITON_CACHE_DIR` and `TORCHINDUCTOR_CACHE_DIR` somewhere writable that
+  allows running code.
+- **`Failed to find C compiler`**: outside the image, install `gcc`
+  (`build-essential`), or set `training.compile` to `false`.
+- **Slow BF16/FP16 in a derived image:** `pip install` of anything that depends
+  on torch puts back cuDNN 9.10 (torch 2.9's pin). Run
+  `pip install -U "nvidia-cudnn-cu12>=9.15"` after it; check with
+  `python -c "import torch; print(torch.backends.cudnn.version())"` (want 91500
+  or more).
+- **Shared memory:** `--ipc=host`, or a large `--shm-size`, for the data loader
+  workers.
+
 ---
 
-## Changes in 3.0.0 (unreleased; 3.0.0rc0 is the release candidate)
+## Changes in 3.0.1 (2026-12-03)
 
-Say so if a user is on a released version, since 2.4.x behaves differently.
-2.5.0 was never released as final; 2.5.0rc0 (tag `v2.5.0-rc`) became 3.0, so
-everything below the DALI items was already in 2.5.0rc0.
+- **Fixed:** the experimental `volumetric_sddl` and `vessel_sddl` losses dilated
+  along swapped X and Y axes (kernel passed as `(ky, kx, kz)` to `max_pool3d`;
+  MIST tensors are `(B, C, X, Y, Z)`). Results change only for data whose X and
+  Y spacing differ. Users of these losses on such data should upgrade.
+- **Docker:** the image build retries the MIST install while PyPI's index
+  catches up with a new release.
+
+## Changes in 3.0.0 (2026-11-22)
+
+3.0.0rc0 and 3.0.0rc1 were its release candidates; rc1 added the pocket nnU-Nets
+and fixed the Docker image. 2.5.0 was never released as final; 2.5.0rc0 (tag
+`v2.5.0-rc`) became 3.0, so everything below the DALI items was already in
+2.5.0rc0. Users on 2.4.x see different behavior in all of these.
 
 - **DALI removed.** The generic loader is the only data loader. Benchmarks with
   BF16: H100 full LiTS 13 s/epoch vs 67 s for DALI; 2× A100 24 vs 88 s (1.92×
