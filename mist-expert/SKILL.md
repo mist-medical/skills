@@ -143,7 +143,7 @@ stops on an existing `config.json`. Use `mist_train --resume`.
                          Omitted: follows preprocessing.zarr.shards (default true)
 --num-workers-preprocess  Parallel workers (default: 1)
 --no-preprocess           Skip reorientation/cropping/resampling/normalization; save NIfTI arrays in the selected format
---compute-dtms            Compute signed distance transform maps (required for bl, hdos, dwce losses)
+--compute-dtms            Compute signed distance transform maps (required for bl, hdos, gsl losses)
 --overwrite               Replace a non-empty NumPy destination or existing Zarr store
 ```
 
@@ -695,7 +695,7 @@ The planner picks valid sizes on its own, so these matter for hand-set patches.
 | `cldice`          | Composite                |      No       |
 | `bl`              | Composite                |      Yes      |
 | `hdos`            | Composite                |      Yes      |
-| `dwce`            | Composite                |      Yes      |
+| `gsl`             | Composite                |      Yes      |
 | `volumetric_sddl` | Composite (experimental) |      No       |
 | `vessel_sddl`     | Composite (experimental) |      No       |
 
@@ -710,30 +710,12 @@ uses foreground-only Dice, whatever the training loss.
 For composite losses, use `--composite-loss-weighting constant/linear/cosine`.
 DTM losses require `--compute-dtms` at preprocess time.
 
-`dwce` (distance-weighted cross-entropy) replaced `gsl` in 3.1.1: the `gsl`
-key now raises an error pointing to `dwce`. Per sample and foreground class it
-computes `sum_x w·BCE(p, y) / sum_x w` with `w = |dtm| ** power` (`power`
-default 1; 2 matches the old `gsl` weights). Its logit gradient is about
-`w·(p − y)`, so confidently wrong voxels far from the boundary keep their
-gradient; `gsl`'s `(2e − e²)` form lost it. In small CPU tests every
-distance-weighted loss under-segmented small structures once α reached 0, so
-decaying schedules end at `end_val` 0.3 by default in 3.1.1 and later; this needs
-confirming on real data.
-
-SDDL surface term (3.1.1 and later): per foreground class,
-`BandDice + far_weight · FarBCE`. The band B is the ground-truth surface
-(6-neighbour, both sides) dilated by an ellipsoid of radius `tau_mm` in mm
-(conv3d with a ball kernel, no gradient); BandDice =
-`1 − 2Σ_B p·y / (Σ_B p + Σ_B y)`, skipping pairs with no target surface; FarBCE
-is mean BCE outside B, so it also penalizes FPs in absent classes. Every voxel's
-gradient is ≈ `p − y`: none points the wrong way and none saturates. It replaced
-the 3.1.0 term (Dice of max-pool-dilated `p − erode(p)`), whose min/max pooling
-sent 5–10% of the gradient the wrong way and saturated on confident errors.
-Neither surface term helps a missed small structure that shares a class with a
-large one (~0.5% of gradient vs ~29% for Dice+CE), so keep the region term
-weighted. `vessel_sddl` keeps its inner clDice blend at `cldice_alpha` (0.5) so
-the scheduled α only weights clDice vs. surface. Reference: `SurfaceBandLogic`
-in `mist/loss_functions/losses/surface_dice_dilation.py`.
+MIST supports generalized surface loss (`gsl`) and the original SDDL
+formulation (Dice of dilated soft predicted and target boundaries), including
+the empty-target and fixed inner-alpha bug fixes. `vessel_sddl` keeps the inner
+clDice blend at `cldice_alpha` (0.5); scheduled alpha controls only the outer
+surface blend. SDDL needs no precomputed DTMs and reads physical spacing from
+the config. SDDL accepts `boundary_ksize` (3).
 
 ### Loss Parameters (`training.loss.params`, 3.1.1 and later)
 
@@ -749,9 +731,8 @@ silent). `sddl_spacing_xyz` is reserved (MIST sets it from
 | Loss              | Parameters                                                                 |
 | ----------------- | -------------------------------------------------------------------------- |
 | All               | `exclude_background`: Dice only; new Dice+CE configs use true, omitted values use false                       |
-| `dwce`            | `power` (1)                                                                |
 | `cldice`          | `iterations` (10), `smooth` (1.0)                                          |
-| `volumetric_sddl` | `tau_mm` (`"auto"`), `tau_safety_factor` (1.25), `far_weight` (1.0), `eps` |
+| `volumetric_sddl` | `tau_mm` (`"auto"`), `tau_safety_factor` (1.25), `boundary_ksize` (3), `eps` |
 | `vessel_sddl`     | As `volumetric_sddl`, plus `cldice_alpha` (0.5), `iterations`, `smooth`    |
 
 `exclude_background` leaves class 0 out of the Dice term only. CE always keeps
@@ -771,7 +752,7 @@ Composite losses blend a region term and a boundary/topology term:
 
 | Schedule   | When to use                                                                                            |
 | ---------- | ------------------------------------------------------------------------------------------------------ |
-| `constant` | Stable boundary term (bl, hdos, dwce with normalized DTMs). Default α=0.5.                             |
+| `constant` | Stable boundary term (bl, hdos, gsl with normalized DTMs). Default α=0.5.                             |
 | `linear`   | Gradually increase boundary term weight over training.                                                 |
 | `cosine`   | Same as linear but smoother. Recommended for `cldice` — skeleton term is unreliable early in training. |
 
@@ -1398,13 +1379,6 @@ Kubernetes `runAsUser`, Apptainer/Singularity on HPC):
 
 These change loss values, so runs before and after don't compare directly.
 
-- **Breaking:** the generalized surface loss (`gsl`) was removed and replaced by
-  distance-weighted cross-entropy (`dwce`), which uses the same DTMs. Configs
-  that name `gsl` fail with a message pointing to `dwce`. Reference:
-  `mist/loss_functions/losses/distance_weighted_ce.py`.
-- **Changed:** `volumetric_sddl` / `vessel_sddl` surface term is now band Dice
-  within `tau_mm` of the ground-truth surface plus mean BCE beyond it (see the
-  SDDL notes above). `boundary_ksize` removed; `far_weight` added.
 - **Fixed:** `vessel_sddl` applied the scheduled α twice (effective weights α²
   on Dice+CE, α(1−α) on clDice, 1−α on surface). The inner clDice blend is now
   fixed at `cldice_alpha` (default 0.5).
@@ -1751,7 +1725,7 @@ frozensets on the `TrainerConstants` dataclass in
 
 ```python
 # inside class TrainerConstants
-DTM_AWARE_LOSSES: frozenset[str] = frozenset({"bl", "hdos", "dwce", "my_loss"})
+DTM_AWARE_LOSSES: frozenset[str] = frozenset({"bl", "hdos", "gsl", "my_loss"})
 COMPOSITE_LOSSES: frozenset[str] = frozenset({..., "my_loss"})
 SPACING_AWARE_LOSSES: frozenset[str] = frozenset({..., "my_loss"})
 ```
