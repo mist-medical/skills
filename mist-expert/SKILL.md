@@ -725,8 +725,10 @@ key train as before. Names are checked against every `__init__` up
 the loss's class hierarchy when training starts, and an unknown name stops with
 a "did you mean" suggestion (losses take `**kwargs`, so typos would otherwise be
 silent). `sddl_spacing_xyz` is reserved (MIST sets it from
-`spatial_config.target_spacing`). `--loss` with a different loss clears
-`params`; on `--resume` a change is warned about.
+`spatial_config.target_spacing`). `--loss` with a different loss keeps
+`exclude_background` and clears the other `params`; switching to `dice` clears
+`exclude_background` too, so set it again when switching back to `dice_ce`. On
+`--resume` a change is warned about.
 
 | Loss              | Parameters                                                                 |
 | ----------------- | -------------------------------------------------------------------------- |
@@ -762,7 +764,8 @@ works). α equals `start_val` for 0-based epochs `0..init_pause` inclusive, so
 the default holds 6 epochs; decay starts at epoch `init_pause + 1`. `constant`
 takes `value` (0.5). Without a schedule (`null`), α is 0.5. The CLI flag writes
 the schedule's default params to `config.json`; fine-tune them under
-`training.loss.composite_loss_weighting`:
+`training.loss.composite_loss_weighting`, then leave the flag off, since passing
+it again resets them (including a custom `end_val`) to the defaults:
 
 ```json
 "loss": {
