@@ -44,7 +44,7 @@ pip install misfit-medical
 ```
 
 or the container: `docker pull mistmedical/misfit:latest`. The image builds on
-`mistmedical/mist:3.0.0`, so it has MIST 3, a C compiler for `torch.compile`,
+`mistmedical/mist:3.1.0`, so it has MIST 3.1, a C compiler for `torch.compile`,
 cuDNN 9.15 or later, and runs under a numeric UID; MIST's container notes
 (`TMPDIR`, Triton cache, `/tmp` with `exec`) apply to it too. From source (to
 add a new model, loss, or aggregator — see Registry Pattern below):
